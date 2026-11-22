@@ -1,8 +1,11 @@
 """Offline packaging and protocol regression checks; no hardware required."""
 import ast
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
+import re
+from types import SimpleNamespace
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +27,7 @@ class SourceChecks(unittest.TestCase):
                 json.loads(path.read_text(encoding='utf-8'))
         manifest = json.loads((COMPONENT / 'manifest.json').read_text())
         self.assertEqual(manifest['domain'], COMPONENT.name)
-        self.assertEqual(manifest['version'], '0.3.9')
+        self.assertEqual(manifest['version'], '0.3.10')
         self.assertEqual(manifest['codeowners'], ['@hubertpi'])
         self.assertEqual(json.loads((ROOT / 'hacs.json').read_text()), {'name': 'Crestron DM Control', 'render_readme': True})
         self.assertEqual((COMPONENT / 'strings.json').read_bytes(), (COMPONENT / 'translations/en.json').read_bytes())
@@ -57,6 +60,66 @@ class SourceChecks(unittest.TestCase):
         for opcode in (-1, 256):
             with self.assertRaises(ValueError):
                 probe.build_serial_command_frame('169.254.0.35', b'x', opcode)
+
+def load_integration_function(name, class_name=None, **namespace):
+    path = COMPONENT / '__init__.py'
+    module = ast.parse(path.read_text(), filename=str(path))
+    if class_name:
+        module = next(node for node in module.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    function = next(
+        node for node in module.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+    )
+    exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), namespace)
+    return namespace[name]
+
+
+class LampHoursChecks(unittest.TestCase):
+    def test_lamp_hours_reply_and_serial_frame(self):
+        parse_hours = load_integration_function('parse_projector_lamp_hours', re=re)
+        self.assertEqual(parse_hours('LAMP=1185'), 1185)
+        self.assertEqual(parse_hours('LAMP=0000'), 0)
+        for reply in ('PWR=00', 'ERR', 'LAMP=', 'LAMP=-1', 'LAMP=12x'):
+            self.assertIsNone(parse_hours(reply))
+        probe = load('probe')
+        self.assertEqual(
+            probe.build_serial_command_frame('169.254.0.35', b'LAMP?\r', 0x08),
+            bytes.fromhex('05000e00000b20010812004c414d503f0d'),
+        )
+
+
+class ReloadChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_stop_with_connected_client_and_rebind(self):
+        stop = load_integration_function('stop', 'DiagnosticProxy', asyncio=asyncio)
+        accepted = asyncio.Event()
+        tasks = set()
+
+        async def handle(reader, writer):
+            task = asyncio.current_task()
+            tasks.add(task)
+            accepted.set()
+            try:
+                await reader.read()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+                tasks.discard(task)
+
+        server = await asyncio.start_server(handle, '127.0.0.1', 0)
+        port = server.sockets[0].getsockname()[1]
+        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+        async with server:
+            try:
+                await asyncio.wait_for(accepted.wait(), 2)
+                await asyncio.wait_for(stop(SimpleNamespace(server=server, tasks=tasks)), 2)
+                self.assertEqual(await asyncio.wait_for(reader.read(), 2), b'')
+                self.assertFalse(tasks)
+            finally:
+                writer.close()
+                await writer.wait_closed()
+        async with await asyncio.start_server(handle, '127.0.0.1', port):
+            pass
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
