@@ -3,7 +3,13 @@ from __future__ import annotations
 
 import time
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import (
+    RestoreSensor,
+    SensorDeviceClass,
+    SensorEntity,
+    SensorStateClass,
+)
+from homeassistant.const import UnitOfTime
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -46,6 +52,7 @@ async def async_setup_entry(
     async_add_entities(
         [
             ProjectorPowerStatusSensor(proxy, entry, _configured_output_name(settings, 17)),
+            ProjectorLampHoursSensor(proxy, entry, _configured_output_name(settings, 17)),
             SonyPowerStatusSensor(
                 proxy, entry, "169.254.0.39", _configured_output_name(settings, 19), "sony_19_1"
             ),
@@ -193,3 +200,36 @@ class SharpPowerStatusSensor(DisplayPowerStatusSensor):
         )
 
 
+
+
+class ProjectorLampHoursSensor(RestoreSensor):
+    """Retain the last valid lifetime lamp usage reading."""
+
+    _attr_should_poll = False
+    _attr_native_unit_of_measurement = UnitOfTime.HOURS
+    _attr_device_class = SensorDeviceClass.DURATION
+    _attr_state_class = SensorStateClass.TOTAL_INCREASING
+
+    def __init__(self, proxy, entry: ConfigEntry, output_name: str) -> None:
+        self._proxy = proxy
+        self._attr_name = f"{output_name} Lamp Hours"
+        self._attr_unique_id = f"{entry.entry_id}_projector_17_1_lamp_hours"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, f"{entry.entry_id}_dm_matrix")},
+            name=DM_DEVICE_NAME,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_sensor_data()) is not None:
+            self._attr_native_value = last.native_value
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, self._proxy.update_signal, self._handle_update)
+        )
+        self._handle_update()
+
+    @callback
+    def _handle_update(self) -> None:
+        if (hours := self._proxy.projector_lamp_hours) is not None:
+            self._attr_native_value = hours
+        self.async_write_ha_state()

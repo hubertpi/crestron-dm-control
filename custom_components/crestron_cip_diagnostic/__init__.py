@@ -47,6 +47,9 @@ _LOGGER = logging.getLogger(__name__)
 PLATFORMS = [Platform.SELECT, Platform.SENSOR, Platform.SWITCH]
 ROUTE_POLL_INTERVAL = timedelta(seconds=30)
 POWER_POLL_INTERVAL = timedelta(seconds=60)
+LAMP_POLL_CHECK_INTERVAL = timedelta(seconds=61)
+LAMP_POLL_SECONDS = timedelta(hours=1).total_seconds()
+PROJECTOR_RECEIVER_IP = "169.254.0.35"
 FAST_POWER_POLL_INTERVAL = timedelta(seconds=1)
 FAST_POWER_POLL_DURATION = 30
 POWER_COMMAND_OPTIMISTIC_SECONDS = 30
@@ -171,6 +174,12 @@ class RelaySession:
             return
         self.receiver_ip = extract_receiver_ip(self.identify_buffer, data)
 
+def parse_projector_lamp_hours(reply: str) -> int | None:
+    """Parse a complete Epson lamp-hours response."""
+    match = re.fullmatch(r"LAMP=([0-9]{1,8})", reply)
+    return int(match.group(1)) if match else None
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if entry.title.startswith("CIP diagnostic "):
         hass.config_entries.async_update_entry(entry, title="Crestron DM Control")
@@ -197,6 +206,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             hass, proxy._async_fast_power_refresh, FAST_POWER_POLL_INTERVAL
         )
     )
+    entry.async_on_unload(
+        async_track_time_interval(hass, proxy.async_poll_lamp_hours, LAMP_POLL_CHECK_INTERVAL)
+    )
     try:
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     except Exception:
@@ -207,11 +219,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     proxy = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     if proxy:
         await proxy.stop()
-    return unload_ok
+    return True
 
 
 async def async_reload_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -268,6 +281,8 @@ class DiagnosticProxy:
         self.active_sessions: dict[str, RelaySession] = {}
         self.folder = Path(hass.config.path("crestron_cip_diagnostic"))
         self.last_power_code: str | None = None
+        self.projector_lamp_hours: int | None = None
+        self.next_lamp_poll = 0.0
         self.sony_power_states: dict[str, str] = {}
         self.sharp_power_states: dict[str, str] = {}
         self.display_status_timestamps: dict[str, float] = {}
@@ -299,11 +314,16 @@ class DiagnosticProxy:
     async def stop(self):
         if self.server:
             self.server.close()
-            await self.server.wait_closed()
-        for task in list(self.tasks):
+            # wait_closed also waits for accepted connections on modern Python.
+            if close_clients := getattr(self.server, "close_clients", None):
+                close_clients()
+        tasks = tuple(self.tasks)
+        for task in tasks:
             task.cancel()
-        if self.tasks:
-            await asyncio.gather(*self.tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        if self.server:
+            await self.server.wait_closed()
 
     async def handle(self, client_reader, client_writer):
         self.session += 1
@@ -425,9 +445,15 @@ class DiagnosticProxy:
 
     async def _process_matrix_responses(self, session: RelaySession, data: bytes):
         """Decode display responses arriving from the DM side of the stream."""
-        if session.receiver_ip == "169.254.0.35":
+        if session.receiver_ip == PROJECTOR_RECEIVER_IP:
             for reply in extract_projector_replies(session.response_buffer, data):
                 self.last_display_replies[session.receiver_ip] = reply
+                hours = parse_projector_lamp_hours(reply)
+                if hours is not None:
+                    self.projector_lamp_hours = hours
+                    self.next_lamp_poll = time.monotonic() + LAMP_POLL_SECONDS
+                    async_dispatcher_send(self.hass, self.update_signal)
+                    continue
                 power_match = re.fullmatch(r"PWR=([0-9A-Fa-f]{2})", reply)
                 if power_match:
                     self.last_power_code = power_match.group(1).upper()
@@ -538,6 +564,19 @@ class DiagnosticProxy:
     async def _async_periodic_power_refresh(self, _now) -> None:
         """Query display power at the slower steady-state cadence."""
         await self.async_refresh_power_states()
+
+    async def async_poll_lamp_hours(self, _now) -> None:
+        """Query once an hour, retrying on the next check if a reply is missed."""
+        now = time.monotonic()
+        if now < self.next_lamp_poll:
+            return
+        self.next_lamp_poll = now + LAMP_POLL_CHECK_INTERVAL.total_seconds()
+        try:
+            session = select_active_session(self.active_sessions.values(), PROJECTOR_RECEIVER_IP)
+            payload = build_serial_command_frame(PROJECTOR_RECEIVER_IP, b"LAMP?\r", 0x08)
+            await self.send_display_command(session, PROJECTOR_RECEIVER_IP, "lamp_hours_query", payload)
+        except (ValueError, OSError) as exc:
+            _LOGGER.debug("Projector lamp-hours request skipped: %s", exc)
 
     async def async_refresh_power_states(self) -> None:
         """Query each identified display session so state stays current."""
