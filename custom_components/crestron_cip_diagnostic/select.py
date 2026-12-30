@@ -27,6 +27,11 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
+    if entry.data.get("matrix_model") == "DM-MD8X1-4K-C":
+        from .switcher import Dm8x1InputSelect
+
+        async_add_entities([Dm8x1InputSelect(entry)])
+        return
     proxy = hass.data[DOMAIN][entry.entry_id]
     settings = {**entry.data, **entry.options}
     entities = []

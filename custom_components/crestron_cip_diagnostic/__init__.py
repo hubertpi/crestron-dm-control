@@ -53,6 +53,11 @@ PROJECTOR_RECEIVER_IP = "169.254.0.35"
 FAST_POWER_POLL_INTERVAL = timedelta(seconds=1)
 FAST_POWER_POLL_DURATION = 30
 POWER_COMMAND_OPTIMISTIC_SECONDS = 30
+SONY_RECEIVERS = ("169.254.0.39", "169.254.0.41")
+SONY_POWER_READY_TIMEOUT = 30.0
+SONY_SETTLE_SECONDS = 2.0
+SONY_INPUT_ACK_TIMEOUT = 2.0
+SONY_INPUT_RETRIES = 3
 SERVICE_SEND_RAW_SERIAL = "send_raw_serial"
 POWER_QUERY_COMMANDS = {
     "169.254.0.35": "power_query",
@@ -120,7 +125,11 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
             proxy, session = matches[0]
             frame = build_serial_command_frame(receiver_ip, payload, opcode)
-            await proxy.send_display_command(session, receiver_ip, "raw_serial", frame)
+            if receiver_ip in SONY_RECEIVERS:
+                async with proxy.power_query_locks[receiver_ip]:
+                    await proxy.send_display_command(session, receiver_ip, "raw_serial", frame)
+            else:
+                await proxy.send_display_command(session, receiver_ip, "raw_serial", frame)
         except (KeyError, ValueError, UnicodeEncodeError) as exc:
             raise HomeAssistantError(str(exc)) from exc
         except OSError as exc:
@@ -181,6 +190,9 @@ def parse_projector_lamp_hours(reply: str) -> int | None:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if entry.data.get("matrix_model") == "DM-MD8X1-4K-C":
+        await hass.config_entries.async_forward_entry_setups(entry, ["select"])
+        return True
     if entry.title.startswith("CIP diagnostic "):
         hass.config_entries.async_update_entry(entry, title="Crestron DM Control")
     proxy = DiagnosticProxy(hass, entry)
@@ -219,6 +231,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    if entry.data.get("matrix_model") == "DM-MD8X1-4K-C":
+        return await hass.config_entries.async_unload_platforms(entry, ["select"])
     if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         return False
     proxy = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
@@ -284,6 +298,9 @@ class DiagnosticProxy:
         self.projector_lamp_hours: int | None = None
         self.next_lamp_poll = 0.0
         self.sony_power_states: dict[str, str] = {}
+        self.sony_input_tasks: dict[str, asyncio.Task] = {}
+        self.sony_power_locks = {ip: asyncio.Lock() for ip in SONY_RECEIVERS}
+        self.sony_input_waiters: dict[str, tuple[RelaySession, asyncio.Future]] = {}
         self.sharp_power_states: dict[str, str] = {}
         self.display_status_timestamps: dict[str, float] = {}
         self.last_display_replies: dict[str, str] = {}
@@ -462,6 +479,14 @@ class DiagnosticProxy:
         elif session.receiver_ip in ("169.254.0.39", "169.254.0.41"):
             for reply in extract_sony_replies(session.sony_response_buffer, data):
                 self.last_display_replies[session.receiver_ip] = reply.hex()
+                # Control replies are three bytes; power-query replies contain data.
+                waiter = self.sony_input_waiters.get(session.receiver_ip)
+                if (
+                    waiter and waiter[0] is session and not waiter[1].done()
+                    and len(reply) == 3 and reply[0] == 0x70
+                    and (sum(reply[:-1]) & 0xFF) == reply[-1]
+                ):
+                    waiter[1].set_result(reply[1])
                 power_state = decode_sony_power_reply(reply)
                 if power_state is not None:
                     self.sony_power_states[session.receiver_ip] = power_state
@@ -603,6 +628,73 @@ class DiagnosticProxy:
             self.last_power_query_at[receiver_ip] = time.monotonic()
 
     async def async_set_display_power(self, receiver_ip: str, is_on: bool) -> None:
+        """Send a power command and select HDMI 1 after each Sony starts."""
+        if receiver_ip not in SONY_RECEIVERS:
+            await self._async_send_display_power(receiver_ip, is_on)
+            return
+        async with self.sony_power_locks[receiver_ip]:
+            # Cancel a pending selection before a newer on/off request.
+            pending = self.sony_input_tasks.pop(receiver_ip, None)
+            if pending is not None:
+                pending.cancel()
+                await asyncio.gather(pending, return_exceptions=True)
+            requested_at = time.monotonic()
+            await self._async_send_display_power(receiver_ip, is_on)
+            if is_on:
+                task = asyncio.create_task(
+                    self._async_ensure_sony_hdmi_1(receiver_ip, requested_at)
+                )
+                self.sony_input_tasks[receiver_ip] = task
+                self.tasks.add(task)
+                task.add_done_callback(self.tasks.discard)
+
+    async def _async_ensure_sony_hdmi_1(self, receiver_ip: str, requested_at: float) -> None:
+        """Wait for fresh confirmed ON, then select HDMI 1 and retry on error."""
+        try:
+            deadline = requested_at + SONY_POWER_READY_TIMEOUT
+            while time.monotonic() < deadline:
+                if (self.sony_power_states.get(receiver_ip) == "On"
+                        and self.display_status_timestamps.get(receiver_ip, 0) >= requested_at):
+                    break
+                await asyncio.sleep(0.25)
+            else:
+                _LOGGER.warning("Sony %s did not confirm power on; HDMI 1 not sent", receiver_ip)
+                return
+            await asyncio.sleep(SONY_SETTLE_SECONDS)
+            for attempt in range(1, SONY_INPUT_RETRIES + 1):
+                if self.sony_power_states.get(receiver_ip) != "On":
+                    return
+                # Keep power queries out of the serial response window. A control
+                # acknowledgement contains no command ID; use the receiver session.
+                try:
+                    async with self.power_query_locks[receiver_ip]:
+                        session = select_active_session(self.active_sessions.values(), receiver_ip)
+                        ack = asyncio.get_running_loop().create_future()
+                        self.sony_input_waiters[receiver_ip] = (session, ack)
+                        try:
+                            await self.send_display_command(
+                                session, receiver_ip, "sony_hdmi_1",
+                                captured_probe(receiver_ip, "sony_hdmi_1"),
+                            )
+                            result = await asyncio.wait_for(ack, SONY_INPUT_ACK_TIMEOUT)
+                        finally:
+                            self.sony_input_waiters.pop(receiver_ip, None)
+                            if not ack.done():
+                                ack.cancel()
+                    if result == 0:
+                        _LOGGER.debug("Sony %s selected HDMI 1", receiver_ip)
+                        return
+                    _LOGGER.debug("Sony %s HDMI 1 attempt %d returned 0x%02x", receiver_ip, attempt, result)
+                except (ValueError, OSError, asyncio.TimeoutError) as exc:
+                    _LOGGER.debug("Sony %s HDMI 1 attempt %d: %s", receiver_ip, attempt, exc)
+                if attempt < SONY_INPUT_RETRIES:
+                    await asyncio.sleep(SONY_SETTLE_SECONDS)
+            _LOGGER.warning("Sony %s did not acknowledge HDMI 1 after %d attempts", receiver_ip, SONY_INPUT_RETRIES)
+        finally:
+            if self.sony_input_tasks.get(receiver_ip) is asyncio.current_task():
+                self.sony_input_tasks.pop(receiver_ip, None)
+
+    async def _async_send_display_power(self, receiver_ip: str, is_on: bool) -> None:
         """Send a power command and poll quickly while the display transitions."""
         command = DISPLAY_POWER_COMMANDS[receiver_ip][0 if is_on else 1]
         self.commanded_power_states[receiver_ip] = (

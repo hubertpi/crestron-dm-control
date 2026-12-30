@@ -45,6 +45,12 @@ CAPTURED_PROBES: dict[tuple[str, str], bytes] = {
     ),
 }
 
+# The original AV3 HDMI 1 command uses opcode 0x09 (seven serial bytes).
+for _sony_receiver in ("169.254.0.39", "169.254.0.41"):
+    CAPTURED_PROBES[(_sony_receiver, "sony_hdmi_1")] = bytes.fromhex(
+        "05000f00000c20010912008c000203040196"
+    )
+
 DEFAULT_SERIAL_OPCODES = {
     "169.254.0.35": 0x09,
     "169.254.0.37": 0x0B,

@@ -2,14 +2,14 @@
 
 **AI authorship:** This integration was written by AI (OpenAI ChatGPT/Codex), with requirements, feedback, and hardware testing provided by the repository owner.
 
-Home Assistant integration for a Crestron DM-MD8x8 matrix and compatible
-DM-RMC display endpoints.
+Home Assistant integration for a Crestron DM-MD8x8 matrix, compatible
+DM-RMC display endpoints, and a DM-MD8X1-4K-C switcher.
 
 ## Install through HACS
 
 1. Open **HACS**, open the three-dot menu, and select **Custom repositories**.
 2. Add `https://github.com/hubertpi/crestron-dm-control` with type **Integration**.
-3. Find **Crestron DM Control** and download version **0.3.9**.
+3. Find **Crestron DM Control** and download version **0.3.11**.
 4. Restart Home Assistant.
 5. For a new installation, open **Settings â†’ Devices & services â†’ Add integration â†’ Crestron DM Control**.
 
@@ -17,7 +17,7 @@ This is a HACS custom repository; it is not in the default catalog. HACS install
 
 ### Upgrade an existing manual installation
 
-Back up your Home Assistant configuration, then download this repository through HACS and restart. The integration domain remains `crestron_cip_diagnostic`, version 0.3.9, so your existing config entry and entity identities are retained. Do not delete and recreate your existing integration entry. Future releases can be downloaded through HACS; restart Home Assistant after updating.
+Back up your Home Assistant configuration, then download this repository through HACS and restart. The integration domain remains `crestron_cip_diagnostic`, version 0.3.11, so your existing config entry and entity identities are retained. Do not delete and recreate your existing integration entry. Future releases can be downloaded through HACS; restart Home Assistant after updating.
 
 ### Manual installation
 
@@ -30,6 +30,11 @@ Set the listener bind IP to an address assigned to your Home Assistant host, and
 Standalone CIP mode is enabled by default. The target AV3 IP/port are used only if standalone mode is disabled in **Configure**. In **Settings â†’ Devices & services â†’ Crestron DM Control â†’ Configure**, edit connections, input/output labels, and the available sources for each output.
 
 If running the CIP Bridge alongside DM Control, each listener must use a distinct bind IP/port combination; two integrations cannot listen on the same address and port.
+
+For a DM-MD8X1-4K-C, choose the switcher setup option and enter its console
+address and port (default 23). The switcher has a separate device and source
+selector with HDMI 1–4 and Off. The selector records the last requested route;
+it does not poll the hardware for route feedback.
 
 ## What it provides
 
@@ -64,6 +69,12 @@ period and returns to the device-reported status when it arrives. No manual
 query button is needed. A switch remains unavailable until it receives a
 valid status reply or a power command is pending, and becomes unavailable if
 replies stop for more than 90 seconds.
+
+For the two mapped Sony TVs, a Home Assistant power-on command waits up to 30
+seconds for fresh reported On status, allows two seconds for the TV to settle,
+then requests HDMI 1 over RS-232. It retries up to three times if the TV rejects
+the command or does not acknowledge it. A newer power-off command cancels pending
+input selection. The Crestron matrix continues to select the actual source.
 
 ## Raw serial action
 

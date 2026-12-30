@@ -3,6 +3,13 @@
     "step": {
       "user": {
         "title": "Crestron DM Control",
+        "menu_options": {
+          "matrix": "DM-MD8X8 matrix",
+          "switcher": "DM-MD8X1-4K-C switcher"
+        }
+      },
+      "matrix": {
+        "title": "Crestron DM Control",
         "description": "Control DM-MD8x8 routing and display power from Home Assistant. Power state is queried automatically. Standalone mode emulates the AV3 CIP endpoint so the DM can connect directly to Home Assistant.",
         "data": {
           "bind_host": "Listener bind IP",
@@ -12,9 +19,22 @@
           "matrix_host": "DM-MD8x8 IP",
           "matrix_console_port": "DM console port"
         }
+      },
+      "switcher": {
+        "title": "DM-MD8X1-4K-C",
+        "data": {
+          "matrix_host": "Switcher IP address",
+          "matrix_console_port": "Telnet console port"
+        }
       }
     },
-    "abort": {}
+    "abort": {
+      "already_configured": "This switcher is already configured."
+    },
+    "error": {
+      "cannot_connect": "Could not connect to the switcher console.",
+      "wrong_model": "The console did not identify itself as DM-MD8X1-4K-C."
+    }
   },
   "options": {
     "step": {
