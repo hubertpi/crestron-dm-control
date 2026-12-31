@@ -50,6 +50,11 @@ for _sony_receiver in ("169.254.0.39", "169.254.0.41"):
     CAPTURED_PROBES[(_sony_receiver, "sony_hdmi_1")] = bytes.fromhex(
         "05000f00000c20010912008c000203040196"
     )
+    # Live-tested on the right BRAVIA: FF FF is rejected, while 04 01
+    # returns the actual HDMI type/number even when HDMI 2 is selected.
+    CAPTURED_PROBES[(_sony_receiver, "sony_input_query")] = bytes.fromhex(
+        "05000e00000b200108120083000204018a"
+    )
 
 DEFAULT_SERIAL_OPCODES = {
     "169.254.0.35": 0x09,
@@ -191,7 +196,7 @@ def extract_cip_serial_replies(
 
 def extract_sony_replies(buffer: bytearray, data: bytes) -> list[bytes]:
     """Extract enclosed Sony binary replies from a reassembled CIP stream."""
-    return extract_cip_serial_replies(buffer, data, (0x07, 0x09))
+    return extract_cip_serial_replies(buffer, data, (0x07, 0x08, 0x09, 0x0A))
 
 
 def decode_sony_power_reply(reply: bytes) -> str | None:
@@ -205,6 +210,29 @@ def decode_sony_power_reply(reply: bytes) -> str | None:
     ):
         return {0x00: "Off", 0x01: "On"}.get(reply[3], f"Power code 0x{reply[3]:02x}")
     return None
+
+
+def decode_sony_input_reply(reply: bytes) -> tuple[int, int] | None:
+    """Decode a successful two-data-byte answer to the input query.
+
+    Other inquiries (e.g. volume) also return two data bytes, so callers
+    must correlate this with an outstanding input query.
+    """
+    if (
+        len(reply) == 6
+        and reply[:3] == b"\x70\x00\x03"
+        and sum(reply[:-1]) & 0xFF == reply[-1]
+    ):
+        return reply[3], reply[4]
+    return None
+
+
+def format_sony_input(value: tuple[int, int]) -> str:
+    """Describe HDMI feedback without guessing labels for other input types."""
+    input_type, input_number = value
+    if input_type == 0x04:
+        return f"HDMI {input_number}"
+    return f"Type 0x{input_type:02X}, input 0x{input_number:02X}"
 
 
 def decode_sharp_power_reply(reply: bytes) -> str | None:

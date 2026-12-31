@@ -3,9 +3,12 @@ import ast
 import asyncio
 import importlib.util
 import json
+import logging
+import time
 from pathlib import Path
 import re
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +52,28 @@ class SourceChecks(unittest.TestCase):
         self.assertEqual(probe.decode_sharp_power_reply(b'1\r'), 'On')
         self.assertIsNone(probe.decode_sharp_power_reply(b'ERR\r'))
 
+    def test_sony_input_readback_from_live_capture(self):
+        probe = load('probe')
+        for receiver in ('169.254.0.39', '169.254.0.41'):
+            self.assertEqual(
+                probe.captured_probe(receiver, 'sony_input_query'),
+                bytes.fromhex('05000e00000b200108120083000204018a'),
+            )
+        # Exact CIP frames captured while switching the right TV between HDMI 1/2.
+        hdmi1 = bytes.fromhex('05001000000d20010a15000003700003040178')
+        hdmi2 = bytes.fromhex('05001000000d20010a15000003700003040279')
+        rejected = bytes.fromhex('05000e00000b2001081500000370030174')
+        buffer = bytearray()
+        self.assertEqual(probe.extract_sony_replies(buffer, hdmi1[:9]), [])
+        replies = probe.extract_sony_replies(buffer, hdmi1[9:] + hdmi2 + rejected)
+        self.assertEqual(
+            [probe.decode_sony_input_reply(reply) for reply in replies],
+            [(4, 1), (4, 2), None],
+        )
+        self.assertIsNone(probe.decode_sony_input_reply(bytes.fromhex('700003040179')))
+        self.assertIsNone(probe.decode_sony_input_reply(bytes.fromhex('7000020173')))
+        self.assertEqual(probe.format_sony_input((4, 2)), 'HDMI 2')
+
     def test_raw_serial_limits_and_observed_frame(self):
         probe = load('probe')
         self.assertEqual(probe.build_serial_command_frame('169.254.0.35', b'PWR ON\r'), bytes.fromhex('05000f00000c2001091200505752204f4e0d'))
@@ -74,6 +99,72 @@ def load_integration_function(name, class_name=None, **namespace):
     )
     exec(compile(ast.Module(body=[function], type_ignores=[]), str(path), 'exec'), namespace)
     return namespace[name]
+
+
+class SonyInputChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_recovery(self):
+        receiver = '169.254.0.41'
+        ensure = load_integration_function(
+            '_async_ensure_sony_hdmi_1', 'DiagnosticProxy',
+            asyncio=asyncio, time=time, SONY_POWER_READY_TIMEOUT=1,
+            SONY_SETTLE_SECONDS=0, SONY_INPUT_RETRIES=3, SONY_HDMI_1=(4, 1),
+            _LOGGER=logging.getLogger(__name__),
+        )
+        for answers, expected_writes in (
+            ([(4, 1)], 0),                # Already on HDMI 1.
+            ([(4, 2), (4, 1)], 1),        # Change and verify.
+            ([None, (4, 1)], 1),          # Home screen rejects query; recover.
+            ([(4, 2), (4, 2), (4, 2), (4, 1)], 2),  # ACK is not proof.
+        ):
+            with self.subTest(answers=answers):
+                requested_at = time.monotonic()
+                proxy = SimpleNamespace(
+                    sony_power_states={receiver: 'On'},
+                    display_status_timestamps={receiver: requested_at},
+                    sony_input_tasks={receiver: asyncio.current_task()},
+                    power_query_locks={receiver: asyncio.Lock()},
+                    _async_query_sony_input=AsyncMock(side_effect=answers),
+                    _async_sony_input_transaction=AsyncMock(return_value=0),
+                )
+                await ensure(proxy, receiver, requested_at)
+                self.assertEqual(proxy._async_sony_input_transaction.await_count, expected_writes)
+                for call in proxy._async_sony_input_transaction.await_args_list:
+                    self.assertEqual(call.args, (receiver, 'sony_hdmi_1'))
+                self.assertFalse(proxy.sony_input_tasks)
+
+    async def test_transaction_correlates_with_session_and_command(self):
+        probe = load('probe')
+        receiver = '169.254.0.41'
+        session = SimpleNamespace(receiver_ip=receiver, sony_response_buffer=bytearray())
+        process = load_integration_function(
+            '_process_matrix_responses', 'DiagnosticProxy',
+            RelaySession=SimpleNamespace, PROJECTOR_RECEIVER_IP='169.254.0.35',
+            extract_sony_replies=probe.extract_sony_replies,
+            decode_sony_input_reply=probe.decode_sony_input_reply,
+            decode_sony_power_reply=probe.decode_sony_power_reply,
+            time=time, async_dispatcher_send=lambda *args: None,
+        )
+        future = asyncio.get_running_loop().create_future()
+        proxy = SimpleNamespace(
+            sony_input_waiters={receiver: (session, 'sony_input_query', future)},
+            sony_input_states={}, sony_power_states={}, display_status_timestamps={},
+            last_display_replies={}, hass=None, update_signal=None,
+        )
+        power = bytes.fromhex('05000f00000c200109150000037000020173')
+        hdmi2 = bytes.fromhex('05001000000d20010a15000003700003040279')
+        await process(proxy, session, power)
+        self.assertEqual(proxy.sony_power_states[receiver], 'On')
+        self.assertFalse(future.done())
+        other = SimpleNamespace(receiver_ip=receiver, sony_response_buffer=bytearray())
+        await process(proxy, other, hdmi2)
+        self.assertFalse(future.done())
+        await process(proxy, session, hdmi2)
+        self.assertEqual(future.result(), (4, 2))
+        future = asyncio.get_running_loop().create_future()
+        proxy.sony_input_waiters[receiver] = (session, 'sony_input_query', future)
+        await process(proxy, session, bytes.fromhex('05000e00000b2001081500000370030174'))
+        self.assertIsNone(future.result())
+
 
 
 class LampHoursChecks(unittest.TestCase):

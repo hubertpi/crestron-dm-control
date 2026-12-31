@@ -39,6 +39,16 @@ query button is needed. A switch remains unavailable until it receives a
 valid status reply or a power command is pending, and becomes unavailable if
 replies stop for more than 90 seconds.
 
+For the two mapped Sony TVs, a Home Assistant power-on command waits up to 30
+seconds for fresh reported On status, allows two seconds for the TV to settle,
+and queries the actual input using RS-232 (83 00 02 04 01 8A). If the TV is
+already on HDMI 1, no input change is sent. Otherwise, or if the inquiry
+is rejected, it selects HDMI 1 and verifies the result, with up to three
+attempts. A newer power-off command cancels pending input selection.
+While powered on, the input is also queried every 60 seconds and exposed
+as the tv_input attribute on the corresponding power status sensor. The
+Crestron matrix continues to select the actual source.
+
 ## Raw serial action
 
 The `crestron_cip_diagnostic.send_raw_serial` action sends an experimental

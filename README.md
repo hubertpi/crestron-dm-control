@@ -9,7 +9,7 @@ DM-RMC display endpoints, and a DM-MD8X1-4K-C switcher.
 
 1. Open **HACS**, open the three-dot menu, and select **Custom repositories**.
 2. Add `https://github.com/hubertpi/crestron-dm-control` with type **Integration**.
-3. Find **Crestron DM Control** and download version **0.3.11**.
+3. Find **Crestron DM Control** and download version **0.3.12**.
 4. Restart Home Assistant.
 5. For a new installation, open **Settings â†’ Devices & services â†’ Add integration â†’ Crestron DM Control**.
 
@@ -17,7 +17,7 @@ This is a HACS custom repository; it is not in the default catalog. HACS install
 
 ### Upgrade an existing manual installation
 
-Back up your Home Assistant configuration, then download this repository through HACS and restart. The integration domain remains `crestron_cip_diagnostic`, version 0.3.11, so your existing config entry and entity identities are retained. Do not delete and recreate your existing integration entry. Future releases can be downloaded through HACS; restart Home Assistant after updating.
+Back up your Home Assistant configuration, then download this repository through HACS and restart. The integration domain remains `crestron_cip_diagnostic`, version 0.3.12, so your existing config entry and entity identities are retained. Do not delete and recreate your existing integration entry. Future releases can be downloaded through HACS; restart Home Assistant after updating.
 
 ### Manual installation
 
@@ -72,9 +72,13 @@ replies stop for more than 90 seconds.
 
 For the two mapped Sony TVs, a Home Assistant power-on command waits up to 30
 seconds for fresh reported On status, allows two seconds for the TV to settle,
-then requests HDMI 1 over RS-232. It retries up to three times if the TV rejects
-the command or does not acknowledge it. A newer power-off command cancels pending
-input selection. The Crestron matrix continues to select the actual source.
+and queries the actual input using RS-232 (83 00 02 04 01 8A). If the TV is
+already on HDMI 1, no input change is sent. Otherwise, or if the inquiry
+is rejected, it selects HDMI 1 and verifies the result, with up to three
+attempts. A newer power-off command cancels pending input selection.
+While powered on, the input is also queried every 60 seconds and exposed
+as the tv_input attribute on the corresponding power status sensor. The
+Crestron matrix continues to select the actual source.
 
 ## Raw serial action
 

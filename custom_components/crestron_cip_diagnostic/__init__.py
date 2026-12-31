@@ -33,6 +33,7 @@ from .probe import (
     direct_device_initialization,
     direct_session_replies,
     decode_sony_power_reply,
+    decode_sony_input_reply,
     decode_sharp_power_reply,
     extract_projector_replies,
     extract_cip_frames,
@@ -56,7 +57,8 @@ POWER_COMMAND_OPTIMISTIC_SECONDS = 30
 SONY_RECEIVERS = ("169.254.0.39", "169.254.0.41")
 SONY_POWER_READY_TIMEOUT = 30.0
 SONY_SETTLE_SECONDS = 2.0
-SONY_INPUT_ACK_TIMEOUT = 2.0
+SONY_INPUT_REPLY_TIMEOUT = 2.0
+SONY_HDMI_1 = (0x04, 0x01)
 SONY_INPUT_RETRIES = 3
 SERVICE_SEND_RAW_SERIAL = "send_raw_serial"
 POWER_QUERY_COMMANDS = {
@@ -300,7 +302,8 @@ class DiagnosticProxy:
         self.sony_power_states: dict[str, str] = {}
         self.sony_input_tasks: dict[str, asyncio.Task] = {}
         self.sony_power_locks = {ip: asyncio.Lock() for ip in SONY_RECEIVERS}
-        self.sony_input_waiters: dict[str, tuple[RelaySession, asyncio.Future]] = {}
+        self.sony_input_waiters: dict[str, tuple[RelaySession, str, asyncio.Future]] = {}
+        self.sony_input_states: dict[str, tuple[int, int]] = {}
         self.sharp_power_states: dict[str, str] = {}
         self.display_status_timestamps: dict[str, float] = {}
         self.last_display_replies: dict[str, str] = {}
@@ -479,18 +482,31 @@ class DiagnosticProxy:
         elif session.receiver_ip in ("169.254.0.39", "169.254.0.41"):
             for reply in extract_sony_replies(session.sony_response_buffer, data):
                 self.last_display_replies[session.receiver_ip] = reply.hex()
-                # Control replies are three bytes; power-query replies contain data.
-                waiter = self.sony_input_waiters.get(session.receiver_ip)
-                if (
-                    waiter and waiter[0] is session and not waiter[1].done()
-                    and len(reply) == 3 and reply[0] == 0x70
-                    and (sum(reply[:-1]) & 0xFF) == reply[-1]
-                ):
-                    waiter[1].set_result(reply[1])
+                receiver_ip = session.receiver_ip
+                waiter = self.sony_input_waiters.get(receiver_ip)
+                if waiter and waiter[0] is session and not waiter[2].done():
+                    command, future = waiter[1:]
+                    if command == "sony_input_query":
+                        input_state = decode_sony_input_reply(reply)
+                        if input_state is not None:
+                            future.set_result(input_state)
+                        elif (
+                            len(reply) == 4 and reply[0] == 0x70
+                            and reply[1] != 0 and reply[2] == 0x01
+                            and (sum(reply[:-1]) & 0xFF) == reply[-1]
+                        ):
+                            future.set_result(None)
+                    elif (
+                        len(reply) == 3 and reply[0] == 0x70
+                        and (sum(reply[:-1]) & 0xFF) == reply[-1]
+                    ):
+                        future.set_result(reply[1])
                 power_state = decode_sony_power_reply(reply)
                 if power_state is not None:
-                    self.sony_power_states[session.receiver_ip] = power_state
-                    self.display_status_timestamps[session.receiver_ip] = time.monotonic()
+                    self.sony_power_states[receiver_ip] = power_state
+                    self.display_status_timestamps[receiver_ip] = time.monotonic()
+                    if power_state != "On":
+                        self.sony_input_states.pop(receiver_ip, None)
                 async_dispatcher_send(self.hass, self.update_signal)
         elif session.receiver_ip == "169.254.0.37":
             for reply in extract_sharp_replies(session.response_buffer, data):
@@ -589,6 +605,14 @@ class DiagnosticProxy:
     async def _async_periodic_power_refresh(self, _now) -> None:
         """Query display power at the slower steady-state cadence."""
         await self.async_refresh_power_states()
+        # Read current TV inputs once per steady-state power poll, without
+        # changing them. Startup recovery owns the input while it is running.
+        await asyncio.gather(*(
+            self._async_refresh_sony_input(receiver_ip)
+            for receiver_ip in SONY_RECEIVERS
+            if self.sony_power_states.get(receiver_ip) == "On"
+            and receiver_ip not in self.sony_input_tasks
+        ))
 
     async def async_poll_lamp_hours(self, _now) -> None:
         """Query once an hour, retrying on the next check if a reply is missed."""
@@ -639,6 +663,8 @@ class DiagnosticProxy:
                 pending.cancel()
                 await asyncio.gather(pending, return_exceptions=True)
             requested_at = time.monotonic()
+            # Serialize the power write against an in-flight input inquiry.
+            # The subsequent power poll takes the same lock separately.
             await self._async_send_display_power(receiver_ip, is_on)
             if is_on:
                 task = asyncio.create_task(
@@ -648,8 +674,48 @@ class DiagnosticProxy:
                 self.tasks.add(task)
                 task.add_done_callback(self.tasks.discard)
 
+    async def _async_sony_input_transaction(self, receiver_ip: str, command: str):
+        """Send one query/control and await the corresponding receiver reply.
+
+        Caller holds the receiver's power-query lock for the transaction.
+        """
+        session = select_active_session(self.active_sessions.values(), receiver_ip)
+        future = asyncio.get_running_loop().create_future()
+        self.sony_input_waiters[receiver_ip] = (session, command, future)
+        try:
+            await self.send_display_command(
+                session, receiver_ip, command, captured_probe(receiver_ip, command)
+            )
+            return await asyncio.wait_for(future, SONY_INPUT_REPLY_TIMEOUT)
+        finally:
+            self.sony_input_waiters.pop(receiver_ip, None)
+            if not future.done():
+                future.cancel()
+
+    async def _async_query_sony_input(self, receiver_ip: str) -> tuple[int, int] | None:
+        """Read and publish the TV's actual input; caller holds the serial lock."""
+        try:
+            result = await self._async_sony_input_transaction(receiver_ip, "sony_input_query")
+        except (ValueError, OSError, asyncio.TimeoutError) as exc:
+            _LOGGER.debug("Sony %s input query failed: %s", receiver_ip, exc)
+            result = None
+        if result is None or self.sony_power_states.get(receiver_ip) != "On":
+            self.sony_input_states.pop(receiver_ip, None)
+            result = None
+        else:
+            self.sony_input_states[receiver_ip] = result
+        async_dispatcher_send(self.hass, self.update_signal)
+        return result
+
+    async def _async_refresh_sony_input(self, receiver_ip: str) -> None:
+        """Poll input while powered on; avoid competing with startup recovery."""
+        async with self.power_query_locks[receiver_ip]:
+            if (self.sony_power_states.get(receiver_ip) == "On"
+                    and receiver_ip not in self.sony_input_tasks):
+                await self._async_query_sony_input(receiver_ip)
+
     async def _async_ensure_sony_hdmi_1(self, receiver_ip: str, requested_at: float) -> None:
-        """Wait for fresh confirmed ON, then select HDMI 1 and retry on error."""
+        """Wait for confirmed ON, check the input, and verify any correction."""
         try:
             deadline = requested_at + SONY_POWER_READY_TIMEOUT
             while time.monotonic() < deadline:
@@ -664,32 +730,33 @@ class DiagnosticProxy:
             for attempt in range(1, SONY_INPUT_RETRIES + 1):
                 if self.sony_power_states.get(receiver_ip) != "On":
                     return
-                # Keep power queries out of the serial response window. A control
-                # acknowledgement contains no command ID; use the receiver session.
-                try:
-                    async with self.power_query_locks[receiver_ip]:
-                        session = select_active_session(self.active_sessions.values(), receiver_ip)
-                        ack = asyncio.get_running_loop().create_future()
-                        self.sony_input_waiters[receiver_ip] = (session, ack)
-                        try:
-                            await self.send_display_command(
-                                session, receiver_ip, "sony_hdmi_1",
-                                captured_probe(receiver_ip, "sony_hdmi_1"),
-                            )
-                            result = await asyncio.wait_for(ack, SONY_INPUT_ACK_TIMEOUT)
-                        finally:
-                            self.sony_input_waiters.pop(receiver_ip, None)
-                            if not ack.done():
-                                ack.cancel()
-                    if result == 0:
-                        _LOGGER.debug("Sony %s selected HDMI 1", receiver_ip)
+                # Serialize query, control, and verification against power polls
+                # and raw serial commands. Control ACKs have no command ID.
+                async with self.power_query_locks[receiver_ip]:
+                    if self.sony_power_states.get(receiver_ip) != "On":
                         return
-                    _LOGGER.debug("Sony %s HDMI 1 attempt %d returned 0x%02x", receiver_ip, attempt, result)
-                except (ValueError, OSError, asyncio.TimeoutError) as exc:
-                    _LOGGER.debug("Sony %s HDMI 1 attempt %d: %s", receiver_ip, attempt, exc)
+                    current = await self._async_query_sony_input(receiver_ip)
+                    if current == SONY_HDMI_1:
+                        return
+                    if self.sony_power_states.get(receiver_ip) != "On":
+                        return
+                    # A cancelled query (e.g. TV Home/ambient screen) must not
+                    # prevent the recovery command from selecting HDMI 1.
+                    try:
+                        ack = await self._async_sony_input_transaction(receiver_ip, "sony_hdmi_1")
+                        if ack != 0:
+                            _LOGGER.debug("Sony %s HDMI 1 attempt %d ACK: %s", receiver_ip, attempt, ack)
+                    except (ValueError, OSError, asyncio.TimeoutError) as exc:
+                        _LOGGER.debug("Sony %s HDMI 1 attempt %d: %s", receiver_ip, attempt, exc)
+                    await asyncio.sleep(SONY_SETTLE_SECONDS)
+                    if self.sony_power_states.get(receiver_ip) != "On":
+                        return
+                    if await self._async_query_sony_input(receiver_ip) == SONY_HDMI_1:
+                        _LOGGER.debug("Sony %s HDMI 1 confirmed", receiver_ip)
+                        return
                 if attempt < SONY_INPUT_RETRIES:
                     await asyncio.sleep(SONY_SETTLE_SECONDS)
-            _LOGGER.warning("Sony %s did not acknowledge HDMI 1 after %d attempts", receiver_ip, SONY_INPUT_RETRIES)
+            _LOGGER.warning("Sony %s HDMI 1 not confirmed after %d attempts", receiver_ip, SONY_INPUT_RETRIES)
         finally:
             if self.sony_input_tasks.get(receiver_ip) is asyncio.current_task():
                 self.sony_input_tasks.pop(receiver_ip, None)
@@ -702,7 +769,13 @@ class DiagnosticProxy:
             time.monotonic() + POWER_COMMAND_OPTIMISTIC_SECONDS,
         )
         try:
-            await self.async_send_display_command(receiver_ip, command)
+            if receiver_ip in SONY_RECEIVERS:
+                async with self.power_query_locks[receiver_ip]:
+                    if not is_on:
+                        self.sony_input_states.pop(receiver_ip, None)
+                    await self.async_send_display_command(receiver_ip, command)
+            else:
+                await self.async_send_display_command(receiver_ip, command)
         except (ValueError, OSError):
             self.commanded_power_states.pop(receiver_ip, None)
             async_dispatcher_send(self.hass, self.update_signal)

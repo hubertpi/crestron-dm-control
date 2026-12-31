@@ -24,7 +24,7 @@ from .const import (
     DM_OUTPUT_NAMES,
     DOMAIN,
 )
-from .probe import POWER_STATUS_LABELS
+from .probe import POWER_STATUS_LABELS, format_sony_input
 
 
 DISPLAY_ON_STATES = {
@@ -173,6 +173,16 @@ class SonyPowerStatusSensor(DisplayPowerStatusSensor):
         return self._with_command_transition(
             self._proxy.sony_power_states.get(self._receiver_ip)
         )
+
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        """Expose the TV's own HDMI input separately from its DM route."""
+        attributes = dict(super().extra_state_attributes or {})
+        value = self._proxy.sony_input_states.get(self._receiver_ip)
+        if value is not None and self._proxy.sony_power_states.get(self._receiver_ip) == "On":
+            attributes["tv_input"] = format_sony_input(value)
+        return attributes or None
 
 
 class SharpPowerStatusSensor(DisplayPowerStatusSensor):
